@@ -1,6 +1,7 @@
 [project]
-name = "enterprise-rag-hub"
+name = "enterprise-rag-hub-backend"
 version = "0.1.0"
+description = "Backend API em FastAPI para consulta RAG corporativa com ChromaDB e Groq."
 requires-python = ">=3.11"
 
 [tool.setuptools.packages.find]
