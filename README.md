@@ -35,6 +35,7 @@ CHROMA_PERSIST_DIR=./chroma_db
 SUPABASE_URL=[https://seu-projeto.supabase.co](https://seu-projeto.supabase.co)
 SUPABASE_SERVICE_ROLE_KEY=sua_service_role_key
 SUPABASE_BUCKET=rag-hub-storage
+```
 
 ### Subir a API localmente
 
