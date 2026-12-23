@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,8 +16,9 @@ from app.config import settings
 from app.rag import RAGEngine
 from app.routers.visual import router as visual_router
 from app.storage_sync import storage_sync
-
-from fastapi import Depends, FastAPI, HTTPException, Request
+from app.core.security import require_admin_key
+# Funções responsáveis por registrar e consultar o histórico sincronizado de /ask
+from app.activity_log import get_ask_activity, record_ask_activity
 from app.core.security import require_admin_key
 
 # Configura nivel de log padrao para exibir metricas e avisos da aplicacao
@@ -143,9 +144,8 @@ def ingest(request: Optional[IngestRequest] = None) -> dict:
             detail=f"Erro ao ingerir documentos: {exc}",
         ) from exc
 
-
 @app.post("/ask", response_model=AskResponse)
-def ask(request: AskRequest) -> AskResponse:
+def ask(request: AskRequest, http_request: Request) -> AskResponse:
     """Responde a uma pergunta usando exclusivamente o contexto recuperado."""
     # Evita chamadas vazias caso o usuario envie apenas espacos em branco
     cleaned_question = request.question.strip()
@@ -161,6 +161,28 @@ def ask(request: AskRequest) -> AskResponse:
             k=request.k,
             max_distance=request.max_distance,
         )
+
+        # Recupera request_id e tempo inicial salvos pelo observability_middleware
+        req_id = getattr(http_request.state, "request_id", "—")
+        start_perf = getattr(http_request.state, "start_time", None)
+
+        # Calcula a latência acumulada até o momento em milissegundos
+        latency_ms = (
+            round((time.perf_counter() - start_perf) * 1000, 1)
+            if start_perf is not None
+            else "—"
+        )
+
+        # Salva a consulta no log centralizado antes de devolver a resposta ao cliente
+        record_ask_activity(
+            question=cleaned_question,
+            k=request.k,
+            max_distance=request.max_distance,
+            sources_count=len(result.get("sources", [])),
+            request_id=req_id,
+            response_time_ms=latency_ms,
+        )
+
         return AskResponse(**result)
     except TimeoutError as exc:
         raise HTTPException(
@@ -187,6 +209,10 @@ def ask(request: AskRequest) -> AskResponse:
 async def observability_middleware(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID", str(uuid.uuid4())[:8])
     start = time.perf_counter()
+
+    # Disponibiliza request_id e instante inicial para as rotas (ex.: /ask registrar no log)
+    request.state.request_id = request_id
+    request.state.start_time = start
 
     try:
         response = await call_next(request)
@@ -224,3 +250,12 @@ def get_metrics():
     except Exception as exc:
         logger.exception("Falha ao consultar métricas no ChromaDB")
         raise HTTPException(status_code=503, detail=f"Banco vetorial indisponível: {exc}")
+
+@app.get("/admin/activity", dependencies=[Depends(require_admin_key)])
+def get_admin_activity(limit: int = 50) -> dict:
+    """Retorna o histórico recente de consultas /ask (protegido por X-Admin-Key)."""
+    items = get_ask_activity(limit=limit)
+    return {
+        "items": items,
+        "total": len(items),
+    }

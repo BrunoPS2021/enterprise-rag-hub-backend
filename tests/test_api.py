@@ -194,3 +194,77 @@ def test_metrics_endpoint_returns_collection_stats(
     assert "chunks_indexed" in body
     assert body["vector_db"] == "ChromaDB"
     assert "X-Request-ID" in resp.headers
+
+from app.activity_log import _activity_logs
+
+
+def _clear_activity_logs() -> None:
+    """Limpa o histórico em memória entre testes para evitar contaminação."""
+    _activity_logs.clear()
+
+
+def test_admin_activity_requires_admin_key(isolated_rag: TestClient) -> None:
+    """Garante que GET /admin/activity bloqueia chamadas sem X-Admin-Key válida."""
+    _clear_activity_logs()
+
+    # Sem header de autenticação
+    no_key = isolated_rag.get("/admin/activity")
+    assert no_key.status_code in (401, 403)
+
+    # Com chave inválida
+    wrong_key = isolated_rag.get(
+        "/admin/activity", headers={"X-Admin-Key": "chave-errada"}
+    )
+    assert wrong_key.status_code in (401, 403)
+
+
+def test_ask_records_activity_and_exposes_in_admin_endpoint(
+    isolated_rag: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valida que consultas em POST /ask são registradas e retornadas em GET /admin/activity."""
+    _clear_activity_logs()
+    isolated_rag.post("/ingest", json={"reset": True}, headers=ADMIN_HEADERS)
+
+    # Simula resposta do LLM para não depender de chamada externa
+    fake_llm = RunnableLambda(
+        lambda _input: type(
+            "FakeResponse",
+            (),
+            {"content": "Limite de R$ 350,00 conforme política."},
+        )()
+    )
+    monkeypatch.setattr(rag_engine, "llm", fake_llm)
+
+    # Dispara uma pergunta com X-Request-ID explícito para conferir a correlação
+    ask_resp = isolated_rag.post(
+        "/ask",
+        json={
+            "question": "Qual o limite de diária nacional?",
+            "k": 3,
+            "max_distance": 2.0,
+        },
+        headers={"X-Request-ID": "req-test-01"},
+    )
+    assert ask_resp.status_code == 200
+
+    # Consulta o endpoint administrativo protegido com X-Admin-Key
+    activity_resp = isolated_rag.get(
+        "/admin/activity?limit=10", headers=ADMIN_HEADERS
+    )
+    assert activity_resp.status_code == 200
+
+    payload = activity_resp.json()
+    assert payload["total"] >= 1
+    assert len(payload["items"]) >= 1
+
+    # O registro mais recente deve ficar na primeira posição (appendleft)
+    latest = payload["items"][0]
+    assert latest["question"] == "Qual o limite de diária nacional?"
+    assert latest["k"] == 3
+    assert latest["maxDistance"] == 2.0
+    assert latest["sourcesCount"] >= 1
+    assert latest["requestId"] == "req-test-01"
+    assert latest["timestamp"]
+    assert latest["responseTimeMs"]
+
+    _clear_activity_logs()
