@@ -1,6 +1,7 @@
 import logging
 import time
 import uuid
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -47,12 +48,17 @@ app = FastAPI(
 )
 
 # 1. Configura CORS para permitir requisicoes do navegador/frontend sem bloqueio
+raw_origins = os.getenv("CORS_ORIGINS", "*")
+allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
+allow_all = "*" in allowed_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Em producao, restrinja aos dominios permitidos
-    allow_credentials=True,
+    allow_origins=["*"] if allow_all else allowed_origins,
+    allow_credentials=not allow_all,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Response-Time-Ms"],
 )
 
 # 2. Garante que a pasta de graficos/logos exista e expoe os arquivos em /assets/<arquivo>
