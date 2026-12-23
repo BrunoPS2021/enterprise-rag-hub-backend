@@ -15,6 +15,7 @@ from app.config import settings
 from app.rag import RAGEngine
 from app.routers.visual import router as visual_router
 from app.storage_sync import storage_sync
+import os
 
 # Configura nivel de log padrao para exibir metricas e avisos do backend
 logging.basicConfig(
@@ -27,6 +28,9 @@ logger = logging.getLogger("enterprise_rag_hub.backend.api")
 Path(settings.DATA_DIR).mkdir(parents=True, exist_ok=True)
 Path(settings.CHROMA_PERSIST_DIR).mkdir(parents=True, exist_ok=True)
 storage_sync.restore_snapshot(settings.DATA_DIR, settings.CHROMA_PERSIST_DIR)
+
+if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
+    os.environ["GOOGLE_API_KEY"] = "ci-dummy-key"
 
 # Instancia unica do motor RAG compartilhada entre os endpoints
 rag_engine = RAGEngine()
