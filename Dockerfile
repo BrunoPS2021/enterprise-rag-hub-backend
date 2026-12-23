@@ -18,7 +18,6 @@ RUN pip install --no-cache-dir --upgrade pip \
     && if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; else pip install --no-cache-dir .; fi
 
 COPY app ./app
-COPY static ./static
 COPY tests ./tests
 
 # Pre-baixa o modelo de embeddings durante o build para evitar delay na subida
