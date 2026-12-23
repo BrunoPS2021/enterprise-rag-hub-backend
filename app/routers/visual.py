@@ -1,76 +1,382 @@
 from pathlib import Path
 from typing import Literal
 
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import Response
+from fastapi.responses import FileResponse
+from matplotlib.patches import Arc, Circle, FancyBboxPatch, Polygon, RegularPolygon
 from pydantic import BaseModel, Field
 
-from app.config import settings
+from app.charts import ChartStyle, generate_styled_chart
 
-router = APIRouter(prefix="/visual", tags=["visual"])
+router = APIRouter(prefix="/visual", tags=["Visual & Graficos"])
+
+
+class ChartStylePayload(BaseModel):
+    """Opcoes visuais que o usuario pode personalizar no grafico."""
+
+    chart_type: Literal["bar", "barh", "line", "pie"] = "bar"
+    title: str = "Grafico de Dados"
+    xlabel: str = ""
+    ylabel: str = ""
+    primary_color: str = "#38bdf8"
+    bg_color: str = "#0f172a"
+    panel_color: str = "#1e293b"
+    text_color: str = "#f8fafc"
+    grid_color: str = "#94a3b8"
+    font_family: str = "DejaVu Sans"
+    font_size: int = Field(default=10, ge=6, le=28)
+    width: float = Field(default=8.5, gt=2.0, le=20.0)
+    height: float = Field(default=4.5, gt=2.0, le=15.0)
+    dpi: int = Field(default=150, ge=72, le=300)
+    show_grid: bool = True
 
 
 class ChartRequest(BaseModel):
-    """Payload para geração de gráficos visuais a partir de dados estruturados."""
+    """Payload enviado para gerar um grafico PNG customizado."""
 
-    title: str = Field(..., min_length=1, max_length=120)
-    labels: list[str] = Field(..., min_length=1, max_length=30)
-    values: list[float] = Field(..., min_length=1, max_length=30)
-    chart_type: Literal["bar", "line"] = "bar"
-    save_to_data_dir: bool = False
-
-
-class BadgeRequest(BaseModel):
-    """Payload para geração de emblema/SVG simples de status ou métrica."""
-
-    label: str = Field(..., min_length=1, max_length=40)
-    value: str = Field(..., min_length=1, max_length=40)
-    color: str = Field(default="#2563eb", pattern=r"^#[0-9a-fA-F]{6}$")
-
-
-@router.post("/badge", response_class=Response)
-def generate_badge(payload: BadgeRequest) -> Response:
-    """Retorna um SVG simples de badge/emblema para uso no frontend ou relatórios."""
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="220" height="28" role="img">'
-        '<rect width="110" height="28" fill="#1e293b"/>'
-        f'<rect x="110" width="110" height="28" fill="{payload.color}"/>'
-        '<text x="55" y="18" fill="#ffffff" font-family="sans-serif" font-size="12" '
-        f'text-anchor="middle">{payload.label}</text>'
-        '<text x="165" y="18" fill="#ffffff" font-family="sans-serif" font-size="12" '
-        f'text-anchor="middle">{payload.value}</text>'
-        "</svg>"
-    )
-    return Response(content=svg, media_type="image/svg+xml")
+    labels: list[str] = Field(..., min_length=1)
+    values: list[float] = Field(..., min_length=1)
+    output_name: str = Field(default="custom_chart.png")
+    style: ChartStylePayload = Field(default_factory=ChartStylePayload)
 
 
 @router.post("/chart")
-def generate_chart(payload: ChartRequest) -> dict:
-    """Valida e prepara dados de gráfico; opcionalmente salva JSON em DATA_DIR/charts."""
-    if len(payload.labels) != len(payload.values):
-        raise HTTPException(
-            status_code=422,
-            detail="Os campos 'labels' e 'values' devem ter a mesma quantidade de itens.",
+def create_chart(payload: ChartRequest):
+    """Gera um grafico PNG customizado e devolve a imagem diretamente."""
+    try:
+        style = ChartStyle(
+            chart_type=payload.style.chart_type,
+            title=payload.style.title,
+            xlabel=payload.style.xlabel,
+            ylabel=payload.style.ylabel,
+            primary_color=payload.style.primary_color,
+            bg_color=payload.style.bg_color,
+            panel_color=payload.style.panel_color,
+            text_color=payload.style.text_color,
+            grid_color=payload.style.grid_color,
+            font_family=payload.style.font_family,
+            font_size=payload.style.font_size,
+            figsize=(payload.style.width, payload.style.height),
+            dpi=payload.style.dpi,
+            show_grid=payload.style.show_grid,
+        )
+        out_path = generate_styled_chart(
+            labels=payload.labels,
+            values=payload.values,
+            style=style,
+            output_name=payload.output_name,
+        )
+        return FileResponse(path=out_path, media_type="image/png", filename=out_path.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar grafico: {exc}") from exc
+
+
+# Dataset de fallback caso o usuario peca um grafico sem informar dados nem planilha
+DEFAULT_CHART_LABELS = ["SLA Sev-1", "Limite refeição", "Prazo reembolso"]
+DEFAULT_CHART_VALUES = [0.654, 0.822, 0.828]
+
+
+class PromptChartRequest(BaseModel):
+    """Entrada simples para pedidos em linguagem natural ('gere o grafico de...')."""
+
+    prompt: str = Field(..., min_length=1, description="Pedido em texto do usuario.")
+    labels: list[str] | None = Field(default=None, description="Rotulos opcionais.")
+    values: list[float] | None = Field(default=None, description="Valores opcionais.")
+    output_name: str = Field(default="prompt_chart.png")
+    style: ChartStylePayload = Field(default_factory=ChartStylePayload)
+
+
+@router.post("/chart/from-prompt")
+def create_chart_from_prompt(payload: PromptChartRequest):
+    """Gera um grafico usando dados informados ou um dataset default quando omitidos."""
+    labels = payload.labels if payload.labels else DEFAULT_CHART_LABELS
+    values = payload.values if payload.values else DEFAULT_CHART_VALUES
+
+    style_payload = payload.style.model_copy()
+    if style_payload.title == "Grafico de Dados":
+        style_payload.title = payload.prompt.strip()[:80]
+
+    try:
+        style = ChartStyle(
+            chart_type=style_payload.chart_type,
+            title=style_payload.title,
+            xlabel=style_payload.xlabel,
+            ylabel=style_payload.ylabel,
+            primary_color=style_payload.primary_color,
+            bg_color=style_payload.bg_color,
+            panel_color=style_payload.panel_color,
+            text_color=style_payload.text_color,
+            grid_color=style_payload.grid_color,
+            font_family=style_payload.font_family,
+            font_size=style_payload.font_size,
+            figsize=(style_payload.width, style_payload.height),
+            dpi=style_payload.dpi,
+            show_grid=style_payload.show_grid,
+        )
+        out_path = generate_styled_chart(
+            labels=labels,
+            values=values,
+            style=style,
+            output_name=payload.output_name,
+        )
+        return FileResponse(path=out_path, media_type="image/png", filename=out_path.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar grafico: {exc}") from exc
+
+
+class LogoRequest(BaseModel):
+    """Parametros para geracao local de logo/emblema da marca."""
+
+    brand_name: str = Field(..., min_length=1, description="Nome da marca ou empresa.")
+    concept: str = Field(
+        default="minimalista, tecnologico, profissional",
+        description="Descricao detalhada do estilo, forma, setor e conceito visual.",
+    )
+    subtitle: str = Field(default="", description="Subtitulo opcional abaixo do nome.")
+    primary_color: str = Field(default="#1e293b", description="Cor principal do emblema.")
+    secondary_color: str = Field(default="#38bdf8", description="Cor de destaque.")
+    bg_color: str = Field(default="#0f172a", description="Cor de fundo quando nao transparente.")
+    transparent_bg: bool = Field(default=False, description="Gera PNG com fundo transparente.")
+    output_name: str = Field(default="brand_logo.png")
+
+
+def _is_rocket_lock_concept(concept_text: str) -> bool:
+    c = concept_text.lower()
+    return "foguete" in c and any(
+        k in c for k in ("cadeado", "lock", "seguranca", "segurança")
+    )
+
+
+def _draw_logo_symbol(ax, concept_text: str, primary: str, secondary: str) -> None:
+    """Desenha um emblema geometrico adaptado as palavras-chave do conceito."""
+    c = concept_text.lower()
+
+    if _is_rocket_lock_concept(c):
+        shackle = Arc(
+            (0.5, 0.56),
+            width=0.22,
+            height=0.22,
+            angle=0,
+            theta1=0,
+            theta2=180,
+            color=secondary,
+            linewidth=3,
+            zorder=2,
+        )
+        ax.add_patch(shackle)
+
+        lock_body = FancyBboxPatch(
+            (0.36, 0.34),
+            width=0.28,
+            height=0.22,
+            boxstyle="round,pad=0.02,rounding_size=0.04",
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=2.2,
+            alpha=0.9,
+            zorder=3,
+        )
+        ax.add_patch(lock_body)
+
+        rocket_body = Polygon(
+            [[0.5, 0.84], [0.45, 0.66], [0.55, 0.66]],
+            closed=True,
+            facecolor="#ffffff",
+            edgecolor=secondary,
+            linewidth=1.5,
+            zorder=5,
+        )
+        rocket_fuselage = Polygon(
+            [[0.46, 0.66], [0.54, 0.66], [0.54, 0.52], [0.46, 0.52]],
+            closed=True,
+            facecolor=secondary,
+            edgecolor="#ffffff",
+            linewidth=1.2,
+            zorder=5,
+        )
+        fin_left = Polygon(
+            [[0.46, 0.57], [0.40, 0.50], [0.46, 0.52]],
+            closed=True,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=1.2,
+            zorder=4,
+        )
+        fin_right = Polygon(
+            [[0.54, 0.57], [0.60, 0.50], [0.54, 0.52]],
+            closed=True,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=1.2,
+            zorder=4,
+        )
+        flame = Polygon(
+            [[0.475, 0.52], [0.525, 0.52], [0.50, 0.43]],
+            closed=True,
+            facecolor="#f59e0b",
+            edgecolor="none",
+            zorder=6,
+        )
+        ax.add_patch(fin_left)
+        ax.add_patch(fin_right)
+        ax.add_patch(rocket_fuselage)
+        ax.add_patch(rocket_body)
+        ax.add_patch(flame)
+
+    elif any(k in c for k in ("hexagono", "rede", "dados", "rag", "ia", "tecnologico", "tech")):
+        outer = RegularPolygon(
+            (0.5, 0.56),
+            numVertices=6,
+            radius=0.22,
+            orientation=0,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=2.5,
+            alpha=0.85,
+        )
+        inner = RegularPolygon(
+            (0.5, 0.56),
+            numVertices=6,
+            radius=0.14,
+            orientation=0,
+            facecolor="none",
+            edgecolor="#ffffff",
+            linewidth=1.2,
+            alpha=0.6,
+        )
+        ax.add_patch(outer)
+        ax.add_patch(inner)
+    elif any(k in c for k in ("foguete", "crescimento", "impulso", "rapido", "seta", "futuro")):
+        tri = Polygon(
+            [[0.5, 0.77], [0.33, 0.38], [0.5, 0.46], [0.67, 0.38]],
+            closed=True,
+            facecolor=secondary,
+            edgecolor="#ffffff",
+            linewidth=1.5,
+            alpha=0.9,
+        )
+        ring = Circle(
+            (0.5, 0.56),
+            0.22,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=1.5,
+            alpha=0.35,
+        )
+        ax.add_patch(ring)
+        ax.add_patch(tri)
+    elif any(k in c for k in ("escudo", "seguranca", "corporativo", "enterprise", "confianca")):
+        shield = Polygon(
+            [[0.5, 0.77], [0.68, 0.68], [0.64, 0.44], [0.5, 0.34], [0.36, 0.44], [0.32, 0.68]],
+            closed=True,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=2.5,
+            alpha=0.9,
+        )
+        ax.add_patch(shield)
+    else:
+        c1 = Circle(
+            (0.5, 0.56),
+            0.22,
+            facecolor=primary,
+            edgecolor=secondary,
+            linewidth=2.5,
+            alpha=0.85,
+        )
+        c2 = Circle(
+            (0.5, 0.56),
+            0.15,
+            facecolor="none",
+            edgecolor="#ffffff",
+            linewidth=1.2,
+            alpha=0.55,
+        )
+        ax.add_patch(c1)
+        ax.add_patch(c2)
+
+
+@router.post("/logo")
+def generate_brand_logo(payload: LogoRequest):
+    """Gera um logo geometrico estilizado localmente em data/charts/ e retorna o PNG."""
+    try:
+        output_dir = Path("data/charts")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(payload.output_name).name or "brand_logo.png"
+        out_path = output_dir / safe_name
+
+        fig, ax = plt.subplots(figsize=(6, 6), dpi=150)
+        if not payload.transparent_bg:
+            fig.patch.set_facecolor(payload.bg_color)
+            ax.set_facecolor(payload.bg_color)
+        else:
+            fig.patch.set_alpha(0.0)
+            ax.set_facecolor("none")
+
+        _draw_logo_symbol(ax, payload.concept, payload.primary_color, payload.secondary_color)
+
+        initial = payload.brand_name.strip()[0].upper()
+        initial_y = 0.39 if _is_rocket_lock_concept(payload.concept) else 0.56
+        initial_size = 18 if _is_rocket_lock_concept(payload.concept) else 28
+        ax.text(
+            0.5,
+            initial_y,
+            initial,
+            color="#ffffff",
+            fontsize=initial_size,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            zorder=7,
         )
 
-    saved_path: str | None = None
-    if payload.save_to_data_dir:
-        charts_dir = Path(settings.DATA_DIR) / "charts"
-        charts_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = "".join(
-            ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in payload.title.lower()
+        ax.text(
+            0.5,
+            0.25,
+            payload.brand_name.strip().upper(),
+            color="#ffffff",
+            fontsize=14,
+            fontweight="bold",
+            ha="center",
+            va="center",
         )
-        file_path = charts_dir / f"{safe_name or 'chart'}.json"
-        file_path.write_text(payload.model_dump_json(indent=2), encoding="utf-8")
-        saved_path = str(file_path)
 
-    return {
-        "service": settings.SERVICE_NAME,
-        "title": payload.title,
-        "chart_type": payload.chart_type,
-        "points": [
-            {"label": label, "value": value}
-            for label, value in zip(payload.labels, payload.values)
-        ],
-        "saved_path": saved_path,
-    }
+        sub_text = payload.subtitle.strip() or payload.concept.split(",")[0].strip().upper()
+        if sub_text:
+            ax.text(
+                0.5,
+                0.17,
+                sub_text[:48],
+                color=payload.secondary_color,
+                fontsize=8.5,
+                fontweight="bold",
+                ha="center",
+                va="center",
+            )
+
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        ax.axis("off")
+
+        plt.savefig(
+            out_path,
+            dpi=150,
+            bbox_inches="tight",
+            transparent=payload.transparent_bg,
+            facecolor="none" if payload.transparent_bg else payload.bg_color,
+        )
+        plt.close(fig)
+
+        return FileResponse(path=out_path, media_type="image/png", filename=out_path.name)
+
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar logo: {exc}") from exc

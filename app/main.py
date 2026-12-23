@@ -15,22 +15,18 @@ from app.config import settings
 from app.rag import RAGEngine
 from app.routers.visual import router as visual_router
 from app.storage_sync import storage_sync
-import os
 
-# Configura nivel de log padrao para exibir metricas e avisos do backend
+# Configura nivel de log padrao para exibir metricas e avisos da aplicacao
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
-logger = logging.getLogger("enterprise_rag_hub.backend.api")
+logger = logging.getLogger("enterprise_rag_hub.api")
 
 # Garante diretorios base e restaura snapshot do Supabase antes de abrir o ChromaDB
 Path(settings.DATA_DIR).mkdir(parents=True, exist_ok=True)
 Path(settings.CHROMA_PERSIST_DIR).mkdir(parents=True, exist_ok=True)
 storage_sync.restore_snapshot(settings.DATA_DIR, settings.CHROMA_PERSIST_DIR)
-
-if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
-    os.environ["GOOGLE_API_KEY"] = "ci-dummy-key"
 
 # Instancia unica do motor RAG compartilhada entre os endpoints
 rag_engine = RAGEngine()
@@ -42,24 +38,18 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-# Inicializa a aplicacao FastAPI do Enterprise RAG Hub Backend
+# Inicializa a aplicacao FastAPI do Enterprise RAG Hub
 app = FastAPI(
-    title="Enterprise RAG Hub Backend",
-    description="Backend API de consulta corporativa isolada com ingestao em ChromaDB e Groq.",
+    title="Enterprise RAG Hub",
+    description="API de consulta corporativa isolada com ingestao em ChromaDB e Groq.",
     version="1.1.0",
     lifespan=lifespan,
 )
 
-# 1. Configura CORS para permitir requisicoes do frontend separado (local e producao)
-# Exemplo para restringir:
-# allow_origins=[
-#     "http://localhost:5173",
-#     "http://127.0.0.1:5173",
-#     "https://seu-frontend.onrender.com",
-# ]
+# 1. Configura CORS para permitir requisicoes do navegador/frontend sem bloqueio
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["*"],  # Em producao, restrinja aos dominios permitidos
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -69,6 +59,11 @@ app.add_middleware(
 charts_dir = Path(settings.DATA_DIR) / "charts"
 charts_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/assets", StaticFiles(directory=str(charts_dir)), name="assets")
+
+# 3. Garante que a pasta do frontend local exista e expoe em /ui (ex.: /ui/index.html)
+ui_dir = Path("static")
+ui_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/ui", StaticFiles(directory=str(ui_dir), html=True), name="ui")
 
 app.include_router(visual_router)
 
@@ -111,10 +106,9 @@ class AskResponse(BaseModel):
 
 @app.get("/health")
 def health() -> dict:
-    """Verifica se o backend esta ativo e exibe a configuracao basica carregada."""
+    """Verifica se a API esta ativa e exibe a configuracao basica carregada."""
     return {
         "status": "ok",
-        "service": "enterprise-rag-hub-backend",
         "model": settings.GROQ_MODEL,
         "data_dir": settings.DATA_DIR,
         "chroma_persist_dir": settings.CHROMA_PERSIST_DIR,
@@ -212,7 +206,6 @@ def get_metrics():
         chunks_indexed = rag_engine.vectorstore._collection.count()
         return {
             "status": "healthy",
-            "service": "enterprise-rag-hub-backend",
             "chunks_indexed": chunks_indexed,
             "vector_db": "ChromaDB",
             "llm_provider": "Groq",

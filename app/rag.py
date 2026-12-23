@@ -13,7 +13,6 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_openai import ChatOpenAI
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_core.embeddings import Embeddings
 
 from app.config import settings
 
@@ -52,19 +51,24 @@ SUPPORTED_EXTENSIONS = {
 class RAGEngine:
     """Motor principal de RAG: faz ingestao multi-formato, busca vetorial e geracao."""
 
-    def __init__(
-        self,
-        embeddings: Embeddings | None = None,
-        llm: Any | None = None,
-    ) -> None:
-        """Inicializa embeddings, banco vetorial (ChromaDB), LLM e prompt."""
-        self.embeddings: Embeddings = embeddings or self._create_default_embeddings()
+    def __init__(self) -> None:
+        """Inicializa embeddings locais, banco vetorial (ChromaDB), LLM e prompt."""
+        # Gera embeddings via API do Google Gemini (leve, ideal para 512 MB RAM)
+        gemini_api_key = (
+            os.getenv("GOOGLE_API_KEY")
+            or os.getenv("GEMINI_API_KEY")
+            or "test-dummy-key-for-ci"
+        )
+        self.embeddings = GoogleGenerativeAIEmbeddings(
+            model="models/gemini-embedding-001",
+            google_api_key=gemini_api_key,
+        )
 
         # Abre ou cria a colecao persistente no disco
         self.vectorstore = self._create_vectorstore()
 
         # Configura o modelo de chat compativel com OpenAI API apontando para a Groq
-        self.llm = llm or ChatOpenAI(
+        self.llm = ChatOpenAI(
             api_key=settings.GROQ_API_KEY,
             base_url="https://api.groq.com/openai/v1",
             model=settings.GROQ_MODEL,
@@ -77,21 +81,6 @@ class RAGEngine:
                 ("system", SYSTEM_PROMPT),
                 ("human", "{question}"),
             ]
-        )
-
-    @staticmethod
-    def _create_default_embeddings() -> Embeddings:
-        """Cria embeddings via API do Google Gemini usando chave configurada no ambiente."""
-        gemini_api_key = (
-            os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
-        ).strip()
-        if not gemini_api_key:
-            raise ValueError(
-                "GOOGLE_API_KEY ou GEMINI_API_KEY nao configurada para gerar embeddings."
-            )
-        return GoogleGenerativeAIEmbeddings(
-            model="models/gemini-embedding-001",
-            google_api_key=gemini_api_key,
         )
 
     def _create_vectorstore(self) -> Chroma:
