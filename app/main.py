@@ -17,6 +17,9 @@ from app.rag import RAGEngine
 from app.routers.visual import router as visual_router
 from app.storage_sync import storage_sync
 
+from fastapi import Depends, FastAPI, HTTPException, Request
+from app.core.security import require_admin_key
+
 # Configura nivel de log padrao para exibir metricas e avisos da aplicacao
 logging.basicConfig(
     level=logging.INFO,
@@ -71,8 +74,10 @@ ui_dir = Path("static")
 ui_dir.mkdir(parents=True, exist_ok=True)
 app.mount("/ui", StaticFiles(directory=str(ui_dir), html=True), name="ui")
 
-app.include_router(visual_router)
-
+app.include_router(
+    visual_router,
+    dependencies=[Depends(require_admin_key)],
+)
 
 class IngestRequest(BaseModel):
     """Parametros opcionais para a rotina de ingestao de documentos."""
@@ -121,7 +126,7 @@ def health() -> dict:
     }
 
 
-@app.post("/ingest")
+@app.post("/ingest", dependencies=[Depends(require_admin_key)])
 def ingest(request: Optional[IngestRequest] = None) -> dict:
     """Executa a ingestao dos arquivos Markdown da camada de gestao para o ChromaDB."""
     try:
@@ -206,7 +211,7 @@ async def observability_middleware(request: Request, call_next):
     return response
 
 
-@app.get("/metrics")
+@app.get("/metrics", dependencies=[Depends(require_admin_key)])
 def get_metrics():
     try:
         chunks_indexed = rag_engine.vectorstore._collection.count()
