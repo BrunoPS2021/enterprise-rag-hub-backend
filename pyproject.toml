@@ -11,4 +11,5 @@ include = ["app*"]
 pythonpath = ["."]
 filterwarnings = [
     "ignore:`langchain-community` is being sunset:DeprecationWarning",
+    "ignore::pytest.PytestRemovedIn10Warning",
 ]
