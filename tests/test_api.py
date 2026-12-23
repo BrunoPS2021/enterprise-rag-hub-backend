@@ -2,11 +2,38 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.embeddings import Embeddings
+from langchain_core.runnables import RunnableLambda
 
 from app.config import settings
 from app.main import app, rag_engine
 
-from langchain_core.runnables import RunnableLambda
+
+class FakeEmbeddings(Embeddings):
+    """Embeddings determinísticos locais para rodar testes sem rede ou chave externa."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text)
+
+    @staticmethod
+    def _embed(text: str) -> list[float]:
+        normalized = text.lower()
+        reembolso_score = 1.0 if ("reembolso" in normalized or "diária" in normalized or "diaria" in normalized or "limite" in normalized) else 0.0
+        length_score = min(len(normalized), 200) / 200.0
+        checksum_score = (sum(ord(ch) for ch in normalized) % 97) / 97.0
+        return [reembolso_score, length_score, checksum_score]
+
+
+def _apply_fake_embeddings(monkeypatch: pytest.MonkeyPatch, persist_dir: str | None = None) -> None:
+    fake_embeddings = FakeEmbeddings()
+    monkeypatch.setattr(rag_engine, "embeddings", fake_embeddings)
+    if persist_dir is not None:
+        monkeypatch.setattr(settings, "CHROMA_PERSIST_DIR", persist_dir)
+    rag_engine.vectorstore = rag_engine._create_vectorstore()
+
 
 @pytest.fixture()
 def isolated_rag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -22,11 +49,10 @@ def isolated_rag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     chroma_dir = tmp_path / "chroma_test"
     monkeypatch.setattr(settings, "DATA_DIR", str(data_dir))
-    monkeypatch.setattr(settings, "CHROMA_PERSIST_DIR", str(chroma_dir))
     monkeypatch.setattr(settings, "GROQ_API_KEY", "gsk_test_key")
 
-    # Recria o vectorstore apontando para o diretorio temporario
-    rag_engine.vectorstore = rag_engine._create_vectorstore()
+    # Recria o vectorstore com embeddings falsos apontando para o diretorio temporario
+    _apply_fake_embeddings(monkeypatch, persist_dir=str(chroma_dir))
     return TestClient(app)
 
 
@@ -81,6 +107,7 @@ def test_ask_returns_answer_and_sources(
     assert "350,00" in data["answer"]
     assert "politica_teste.md" in data["sources"]
 
+
 def test_ask_missing_api_key_returns_503(
     isolated_rag: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -88,6 +115,7 @@ def test_ask_missing_api_key_returns_503(
     monkeypatch.setattr(settings, "GROQ_API_KEY", "")
     response = isolated_rag.post("/ask", json={"question": "Qual a política?"})
     assert response.status_code == 503
+
 
 def test_ask_out_of_context_returns_refusal(
     isolated_rag: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -114,6 +142,7 @@ def test_ask_out_of_context_returns_refusal(
     assert data["answer"] == "Não encontrei essa informação na base documental cadastrada."
     assert data["sources"] == []
 
+
 def test_ask_rejects_blank_question():
     client = TestClient(app)
     resp = client.post("/ask", json={"question": "   "})
@@ -130,7 +159,8 @@ def test_ask_returns_504_on_llm_timeout(monkeypatch):
     assert resp.status_code == 504
 
 
-def test_metrics_endpoint_returns_collection_stats():
+def test_metrics_endpoint_returns_collection_stats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _apply_fake_embeddings(monkeypatch, persist_dir=str(tmp_path / "chroma_metrics"))
     client = TestClient(app)
     resp = client.get("/metrics")
     assert resp.status_code == 200
