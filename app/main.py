@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 import uuid
@@ -19,7 +20,27 @@ from app.storage_sync import storage_sync
 from app.core.security import require_admin_key
 # Funções responsáveis por registrar e consultar o histórico sincronizado de /ask
 from app.activity_log import get_ask_activity, record_ask_activity
-from app.core.security import require_admin_key
+
+# Saudações simples respondidas diretamente sem consultar o ChromaDB ou o LLM
+GREETINGS = {
+    "oi",
+    "olá",
+    "ola",
+    "olá tudo bem",
+    "ola tudo bem",
+    "oi tudo bem",
+    "oi, tudo bem",
+    "olá, tudo bem",
+    "ola, tudo bem",
+    "tudo bem",
+    "tudo bem?",
+    "bom dia",
+    "boa tarde",
+    "boa noite",
+    "e aí",
+    "e ai",
+    "opa",
+}
 
 # Configura nivel de log padrao para exibir metricas e avisos da aplicacao
 logging.basicConfig(
@@ -80,6 +101,7 @@ app.include_router(
     dependencies=[Depends(require_admin_key)],
 )
 
+
 class IngestRequest(BaseModel):
     """Parametros opcionais para a rotina de ingestao de documentos."""
 
@@ -94,18 +116,17 @@ class AskRequest(BaseModel):
     """Payload de entrada para consultas na base documental."""
 
     question: str = Field(..., min_length=1, description="Pergunta do usuario.")
-    k: int = Field(
-        default=4,
+    k: Optional[int] = Field(
+        default=None,
         ge=1,
         le=10,
-        description="Quantidade de trechos recuperados do banco vetorial.",
+        description="Quantidade de trechos recuperados (usa o padrão global se omitido).",
     )
-
-    max_distance: float = Field(
-        default=1.2,
+    max_distance: Optional[float] = Field(
+        default=None,
         gt=0.0,
         le=5.0,
-        description="Distancia maxima permitida para considerar um trecho relevante.",
+        description="Distância máxima permitida (usa o padrão global se omitida).",
     )
 
 
@@ -114,6 +135,41 @@ class AskResponse(BaseModel):
 
     answer: str
     sources: list[str]
+
+
+class RetrievalConfig(BaseModel):
+    """Parâmetros globais de recuperação vetorial aplicados às consultas /ask."""
+
+    k: int = Field(default=4, ge=1, le=10)
+    max_distance: float = Field(default=1.2, gt=0.0, le=5.0)
+
+
+# Caminho para persistir os parâmetros globais em disco dentro de DATA_DIR
+RETRIEVAL_CONFIG_PATH = Path(settings.DATA_DIR) / "retrieval_config.json"
+
+
+def _load_retrieval_config() -> RetrievalConfig:
+    """Carrega k e max_distance salvos em disco ou usa os padrões iniciais."""
+    if RETRIEVAL_CONFIG_PATH.exists():
+        try:
+            raw = json.loads(RETRIEVAL_CONFIG_PATH.read_text(encoding="utf-8"))
+            return RetrievalConfig(**raw)
+        except Exception:
+            logger.warning("Falha ao ler retrieval_config.json; usando valores padrão.")
+    return RetrievalConfig(k=4, max_distance=1.2)
+
+
+def _save_retrieval_config(cfg: RetrievalConfig) -> None:
+    """Persiste os parâmetros de recuperação no disco."""
+    RETRIEVAL_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    RETRIEVAL_CONFIG_PATH.write_text(
+        cfg.model_dump_json(indent=2),
+        encoding="utf-8",
+    )
+
+
+# Estado global em memória compartilhado entre as requisições
+active_retrieval_config: RetrievalConfig = _load_retrieval_config()
 
 
 @app.get("/health")
@@ -144,6 +200,7 @@ def ingest(request: Optional[IngestRequest] = None) -> dict:
             detail=f"Erro ao ingerir documentos: {exc}",
         ) from exc
 
+
 @app.post("/ask", response_model=AskResponse)
 def ask(request: AskRequest, http_request: Request) -> AskResponse:
     """Responde a uma pergunta usando exclusivamente o contexto recuperado."""
@@ -155,11 +212,45 @@ def ask(request: AskRequest, http_request: Request) -> AskResponse:
             detail="A pergunta nao pode conter apenas espacos em branco.",
         )
 
+    # Resolve k e max_distance usando a configuração global quando omitidos na requisição
+    effective_k = request.k if request.k is not None else active_retrieval_config.k
+    effective_max_distance = (
+        request.max_distance
+        if request.max_distance is not None
+        else active_retrieval_config.max_distance
+    )
+
+    # Normaliza pontuação e espaços extras para reconhecer cumprimentos simples
+    normalized_question = " ".join(cleaned_question.lower().strip("!?., ").split())
+    if normalized_question in GREETINGS:
+        req_id = getattr(http_request.state, "request_id", "—")
+        start_perf = getattr(http_request.state, "start_time", None)
+        latency_ms = (
+            round((time.perf_counter() - start_perf) * 1000, 1)
+            if start_perf is not None
+            else "—"
+        )
+
+        # Registra a saudação no log sincronizado com os parâmetros efetivos
+        record_ask_activity(
+            question=cleaned_question,
+            k=effective_k,
+            max_distance=effective_max_distance,
+            sources_count=0,
+            request_id=req_id,
+            response_time_ms=latency_ms,
+        )
+
+        return AskResponse(
+            answer="Olá! Tudo bem por aqui. Como posso ajudar você hoje?",
+            sources=[],
+        )
+
     try:
         result = rag_engine.ask(
             question=cleaned_question,
-            k=request.k,
-            max_distance=request.max_distance,
+            k=effective_k,
+            max_distance=effective_max_distance,
         )
 
         # Recupera request_id e tempo inicial salvos pelo observability_middleware
@@ -176,8 +267,8 @@ def ask(request: AskRequest, http_request: Request) -> AskResponse:
         # Salva a consulta no log centralizado antes de devolver a resposta ao cliente
         record_ask_activity(
             question=cleaned_question,
-            k=request.k,
-            max_distance=request.max_distance,
+            k=effective_k,
+            max_distance=effective_max_distance,
             sources_count=len(result.get("sources", [])),
             request_id=req_id,
             response_time_ms=latency_ms,
@@ -251,6 +342,7 @@ def get_metrics():
         logger.exception("Falha ao consultar métricas no ChromaDB")
         raise HTTPException(status_code=503, detail=f"Banco vetorial indisponível: {exc}")
 
+
 @app.get("/admin/activity", dependencies=[Depends(require_admin_key)])
 def get_admin_activity(limit: int = 50) -> dict:
     """Retorna o histórico recente de consultas /ask (protegido por X-Admin-Key)."""
@@ -259,3 +351,21 @@ def get_admin_activity(limit: int = 50) -> dict:
         "items": items,
         "total": len(items),
     }
+
+
+@app.get("/admin/retrieval-config", dependencies=[Depends(require_admin_key)])
+def get_retrieval_config() -> RetrievalConfig:
+    """Retorna os parâmetros globais ativos de k e max_distance."""
+    return active_retrieval_config
+
+
+@app.put("/admin/retrieval-config", dependencies=[Depends(require_admin_key)])
+def update_retrieval_config(payload: RetrievalConfig) -> RetrievalConfig:
+    """Atualiza e salva globalmente k e max_distance para todas as consultas."""
+    global active_retrieval_config
+    active_retrieval_config = RetrievalConfig(
+        k=payload.k,
+        max_distance=payload.max_distance,
+    )
+    _save_retrieval_config(active_retrieval_config)
+    return active_retrieval_config
