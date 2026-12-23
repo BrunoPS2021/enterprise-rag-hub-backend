@@ -16,6 +16,13 @@ from app.charts import ChartStyle, generate_styled_chart
 router = APIRouter(prefix="/visual", tags=["Visual & Graficos"])
 
 
+def _normalize_png_name(output_name: str, default_name: str) -> str:
+    """Garante nome de arquivo seguro (sem diretórios) terminado em .png."""
+    raw_name = Path(output_name).name.strip() or default_name
+    stem = Path(raw_name).stem or Path(default_name).stem
+    return f"{stem}.png"
+
+
 class ChartStylePayload(BaseModel):
     """Opcoes visuais que o usuario pode personalizar no grafico."""
 
@@ -65,11 +72,14 @@ def create_chart(payload: ChartRequest):
             dpi=payload.style.dpi,
             show_grid=payload.style.show_grid,
         )
-        out_path = generate_styled_chart(
-            labels=payload.labels,
-            values=payload.values,
-            style=style,
-            output_name=payload.output_name,
+        safe_output_name = _normalize_png_name(payload.output_name, "custom_chart.png")
+        out_path = Path(
+            generate_styled_chart(
+                labels=payload.labels,
+                values=payload.values,
+                style=style,
+                output_name=safe_output_name,
+            )
         )
         return FileResponse(path=out_path, media_type="image/png", filename=out_path.name)
     except ValueError as exc:
@@ -120,11 +130,14 @@ def create_chart_from_prompt(payload: PromptChartRequest):
             dpi=style_payload.dpi,
             show_grid=style_payload.show_grid,
         )
-        out_path = generate_styled_chart(
-            labels=labels,
-            values=values,
-            style=style,
-            output_name=payload.output_name,
+        safe_output_name = _normalize_png_name(payload.output_name, "prompt_chart.png")
+        out_path = Path(
+            generate_styled_chart(
+                labels=labels,
+                values=values,
+                style=style,
+                output_name=safe_output_name,
+            )
         )
         return FileResponse(path=out_path, media_type="image/png", filename=out_path.name)
     except ValueError as exc:
@@ -311,7 +324,7 @@ def generate_brand_logo(payload: LogoRequest):
     try:
         output_dir = Path("data/charts")
         output_dir.mkdir(parents=True, exist_ok=True)
-        safe_name = Path(payload.output_name).name or "brand_logo.png"
+        safe_name = _normalize_png_name(payload.output_name, "brand_logo.png")
         out_path = output_dir / safe_name
 
         fig, ax = plt.subplots(figsize=(6, 6), dpi=150)
